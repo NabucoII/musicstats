@@ -329,6 +329,7 @@ local fast_mode = false
 local local_mode = false
 local split_mode = false
 local follow_mode = false
+local any_mode = false
 local help_mode = false
 local login_user = nil
 local me_user = nil
@@ -369,14 +370,19 @@ local FLAG_DEFS = {
         action = function() split_mode = true end,
     },
     {
+        names = { "--all", "--any", "-a" },
+        desc = "Include all authors and albums without minimum-track or dominance filters",
+        action = function() any_mode = true end,
+    },
+    {
         names = { "--follow", "-F" },
         help_arg = "<q1> [q2...]",
-        desc = "Plot vertical year-by-year timeline charts for artists or tracks",
+        desc = "Plot vertical year-by-year timeline charts for artists, albums, or tracks",
         action = function() follow_mode = true end,
     },
     {
         names = { "--resolve", "-r" },
-        desc = "Force-resolve all uncached track durations via MusicBrainz",
+        desc = "Force-resolve uncached track durations and albums via iTunes/MusicBrainz",
         action = function() resolve_all = true end,
     },
     {
@@ -650,17 +656,27 @@ local function sanitize_query(s)
     return s:gsub([=[[%&%+!%(%)%{%}%[%]%^"~%*:?/\|'-]]=], " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
-local function lookup_itunes_duration(artist, track)
+local function clean_itunes_album(col_name)
+    local c = trim(col_name or "")
+    if c == "" then return nil end
+    if c:lower():match("%s*%-%s*single$") then return nil end
+    c = c:gsub("%s*%-%s*[Ee][Pp]$", "")
+    return trim(c)
+end
+
+local function lookup_itunes_meta(artist, track)
     local q_term = url_encode(artist .. " " .. track)
     local url = "https://itunes.apple.com/search?term=" .. q_term .. "&media=music&entity=song&limit=10"
     local raw = curl_get(url, "musicstats/1.0", false)
-    if not raw or raw == "" then return nil, false end
+    if not raw or raw == "" then return nil, nil, false end
     local data = json.decode(raw)
-    if not (data and type(data.results) == "table") then return nil, false end
+    if not (data and type(data.results) == "table") then return nil, nil, false end
 
     local target_a = artist:lower():gsub("[%s%p]+", "")
     local target_t = track:lower():gsub("[%s%p]+", "")
-    local fallback_len = nil
+    local best_len, best_len_score = nil, -1
+    local best_alb, best_alb_score = nil, -1
+
     for _, r in ipairs(data.results) do
         local len = tonumber(r.trackTimeMillis)
         if len and len > 10000 and len < 600000 then
@@ -669,39 +685,109 @@ local function lookup_itunes_duration(artist, track)
             local a_ok = (ra == target_a) or ra:find(target_a, 1, true) or target_a:find(ra, 1, true)
             local t_ok = (rt == target_t) or rt:find(target_t, 1, true) or target_t:find(rt, 1, true)
             if a_ok and t_ok then
-                if rt == target_t then return len, true end
-                if not fallback_len then fallback_len = len end
+                local exact_t = (rt == target_t) and 10 or 0
+                local exact_a = (ra == target_a) and 5 or 0
+                local l_score = exact_t + exact_a
+                if l_score > best_len_score then
+                    best_len = len
+                    best_len_score = l_score
+                end
+
+                local t_cnt = tonumber(r.trackCount) or 0
+                local col = clean_itunes_album(r.collectionName)
+                if col and t_cnt >= 3 then
+                    local col_low = col:lower()
+                    local is_comp = col_low:find("greatest hits", 1, true)
+                        or col_low:find("best of", 1, true)
+                        or col_low:find("top hits", 1, true)
+                        or col_low:find("now that", 1, true)
+                    local a_score = exact_t + exact_a + (t_cnt >= 7 and 20 or 10) - (is_comp and 25 or 0)
+                    if a_score > best_alb_score then
+                        best_alb = col
+                        best_alb_score = a_score
+                    end
+                end
             end
         end
     end
-    return fallback_len, true
+    return best_len, best_alb, true
 end
 
-local function query_mb(q_str, limit, artist_filter)
+local function pick_mb_release(releases)
+    if type(releases) ~= "table" then return nil, -1 end
+    local best_title, best_score = nil, -1
+    for _, rel in ipairs(releases) do
+        local title = trim(rel.title or "")
+        if title ~= "" and not title:lower():match("%s*%-%s*single$") then
+            local rg = type(rel["release-group"]) == "table" and rel["release-group"] or {}
+            local ptype = tostring(rg["primary-type"] or ""):lower()
+            if ptype ~= "single" and ptype ~= "broadcast" then
+                local score = 0
+                if ptype == "album" then score = score + 30
+                elseif ptype == "ep" then score = score + 20
+                else score = score + 5 end
+
+                if tostring(rel.status or ""):lower() == "official" then
+                    score = score + 10
+                end
+
+                local stypes = type(rg["secondary-types"]) == "table" and rg["secondary-types"] or {}
+                for _, st in ipairs(stypes) do
+                    local stl = tostring(st):lower()
+                    if stl == "compilation" or stl == "live" or stl == "remix" or stl == "dj-mix" or stl == "mixtape/street" then
+                        score = score - 25
+                    end
+                end
+
+                if score > best_score then
+                    best_title = title
+                    best_score = score
+                end
+            end
+        end
+    end
+    return best_title, best_score
+end
+
+local function query_mb_meta(q_str, limit, artist_filter)
     local url = "https://musicbrainz.org/ws/2/recording/?query=" .. url_encode(q_str) .. "&fmt=json&limit=" .. tostring(limit)
     local raw = curl_get(url, string.format("musicstats/1.0 (https://listenbrainz.org/user/%s)", USER), false)
-    if not raw or raw == "" then return nil, false end
+    if not raw or raw == "" then return nil, nil, false end
     local data = json.decode(raw)
     if not (data and type(data.recordings) == "table") then
-        return nil, false
+        return nil, nil, false
     end
     local target_a = artist_filter and artist_filter:lower():gsub("[%s%p]+", "") or nil
+    local best_len = nil
+    local best_alb, best_alb_score = nil, -1
+
     for _, r in ipairs(data.recordings) do
         local len = tonumber(r.length)
-        if len and len > 10000 and len < 600000 then
-            if not target_a then return len, true end
+        local artist_ok = true
+        if target_a then
             local credits = r["artist-credit"] or {}
             local joined = ""
             for _, c in ipairs(credits) do
                 joined = joined .. (c.name or (c.artist and c.artist.name) or "")
             end
             local norm_c = joined:lower():gsub("[%s%p]+", "")
-            if norm_c == "" or norm_c:find(target_a, 1, true) or target_a:find(norm_c, 1, true) then
-                return len, true
+            artist_ok = (norm_c == "" or norm_c:find(target_a, 1, true) or target_a:find(norm_c, 1, true)) and true or false
+        end
+
+        if artist_ok then
+            if not best_len and len and len > 10000 and len < 600000 then
+                best_len = len
+            end
+            if target_a then
+                local alb, sc = pick_mb_release(r.releases)
+                if alb and sc > best_alb_score then
+                    best_alb = alb
+                    best_alb_score = sc
+                end
             end
         end
     end
-    return nil, true
+    return best_len, best_alb, true
 end
 
 local function strip_all_parens(s)
@@ -709,56 +795,89 @@ local function strip_all_parens(s)
     return s:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
-local function lookup_mb_duration(artist, track, title_index)
+local function lookup_track_meta(artist, track, title_index, need_dur, need_alb)
     local clean_t = sanitize_query(track)
     local clean_a = sanitize_query(artist)
-    if clean_t == "" or clean_a == "" then return nil, true end
+    if clean_t == "" or clean_a == "" then return nil, nil, true end
 
     local base_t = sanitize_query(strip_all_parens(track))
+    local found_d = nil
+    local found_a = nil
 
-    -- 0. Check local already-resolved catalog by base title (0 API calls)
-    if title_index and base_t ~= "" then
+    -- 0. Check local already-resolved catalog by base title for duration (0 API calls)
+    if need_dur and title_index and base_t ~= "" then
         local local_hit = title_index[base_t:lower()]
-        if local_hit then return local_hit, true end
+        if local_hit then
+            found_d = local_hit
+            if not need_alb then return found_d, nil, true end
+        end
     end
 
     -- 1. Fast zero-auth iTunes Search lookup (artist + full track)
-    local d_it, ok_it = lookup_itunes_duration(clean_a, clean_t)
-    if d_it then return d_it, true end
+    local d_it, a_it, ok_it = lookup_itunes_meta(clean_a, clean_t)
+    if not found_d and d_it then found_d = d_it end
+    if not found_a and a_it then found_a = a_it end
+    if (not need_dur or found_d) and (not need_alb or found_a) then
+        return found_d, found_a, true
+    end
 
     -- 2. MusicBrainz strict + fuzzy (artist + full track)
     local strict_q = string.format("recording:\"%s\" AND artist:\"%s\"", clean_t, clean_a)
-    local d1, ok1 = query_mb(strict_q, 15, clean_a)
-    if d1 then return d1, true end
+    local d1, a1, ok1 = query_mb_meta(strict_q, 15, clean_a)
+    if not found_d and d1 then found_d = d1 end
+    if not found_a and a1 then found_a = a1 end
+    if (not need_dur or found_d) and (not need_alb or found_a) then
+        return found_d, found_a, true
+    end
 
-    sleep_sec(1.05)
-    local d2, ok2 = query_mb(clean_t .. " " .. clean_a, 15, clean_a)
-    if d2 then return d2, true end
+    local ok2 = true
+    if need_dur and not found_d then
+        sleep_sec(1.05)
+        local d2, a2
+        d2, a2, ok2 = query_mb_meta(clean_t .. " " .. clean_a, 15, clean_a)
+        if not found_d and d2 then found_d = d2 end
+        if not found_a and a2 then found_a = a2 end
+        if (not need_dur or found_d) and (not need_alb or found_a) then
+            return found_d, found_a, true
+        end
+    end
 
     -- 3. Strip all (...) and [...] (e.g. Hardstyle, Sped Up, Remix) and retry
     local ok3, ok4 = true, true
     if base_t ~= "" and base_t:lower() ~= clean_t:lower() then
-        local d3
-        d3, ok3 = lookup_itunes_duration(clean_a, base_t)
-        if d3 then return d3, true end
+        local d3, a3
+        d3, a3, ok3 = lookup_itunes_meta(clean_a, base_t)
+        if not found_d and d3 then found_d = d3 end
+        if not found_a and a3 then found_a = a3 end
+        if (not need_dur or found_d) and (not need_alb or found_a) then
+            return found_d, found_a, true
+        end
 
-        sleep_sec(1.05)
-        local d4
-        d4, ok4 = query_mb(string.format("recording:\"%s\" AND artist:\"%s\"", base_t, clean_a), 15, clean_a)
-        if d4 then return d4, true end
+        if need_dur and not found_d then
+            sleep_sec(1.05)
+            local d4, a4
+            d4, a4, ok4 = query_mb_meta(string.format("recording:\"%s\" AND artist:\"%s\"", base_t, clean_a), 15, clean_a)
+            if not found_d and d4 then found_d = d4 end
+            if not found_a and a4 then found_a = a4 end
+            if (not need_dur or found_d) and (not need_alb or found_a) then
+                return found_d, found_a, true
+            end
+        end
     end
 
-    -- 4. Title-only fallback (no artist) to grab original track length for remixes/reuploads
-    local search_t = (base_t ~= "" and #base_t >= 4) and base_t or clean_t
+    -- 4. Title-only fallback (no artist) ONLY for duration, never for album
     local ok5 = true
-    if #search_t >= 4 then
-        sleep_sec(1.05)
-        local d5
-        d5, ok5 = query_mb(string.format("recording:\"%s\"", search_t), 10, nil)
-        if d5 and d5 < 600000 then return d5, true end
+    if need_dur and not found_d then
+        local search_t = (base_t ~= "" and #base_t >= 4) and base_t or clean_t
+        if #search_t >= 4 then
+            sleep_sec(1.05)
+            local d5
+            d5, _, ok5 = query_mb_meta(string.format("recording:\"%s\"", search_t), 10, nil)
+            if d5 and d5 < 600000 then found_d = d5 end
+        end
     end
 
-    return nil, (ok_it and ok1 and ok2 and ok3 and ok4 and ok5)
+    return found_d, found_a, (ok_it and ok1 and ok2 and ok3 and ok4 and ok5)
 end
 local NOW = os.time()
 local MISS_TTL = 7 * 86400
@@ -773,10 +892,26 @@ local function norm_cache_key(k)
     return tostring(k or ""):lower():gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
+local function cached_album(entry)
+    if type(entry) == "table" and type(entry.album) == "string" and entry.album ~= "" then
+        return entry.album
+    end
+    return nil
+end
+
 local function needs_lookup(entry)
     if entry == nil or entry == false then return true end
     if type(entry) == "table" and entry.ms == false then
         return resolve_all or ((NOW - (tonumber(entry.ts) or 0)) >= MISS_TTL)
+    end
+    return false
+end
+
+local function needs_album_lookup(entry)
+    if not resolve_all then return false end
+    if type(entry) ~= "table" or entry.album == nil then return true end
+    if entry.album == false then
+        return (NOW - (tonumber(entry.ts) or 0)) >= MISS_TTL
     end
     return false
 end
@@ -830,6 +965,8 @@ local function normalize_album(clean_artist, raw_release)
         rel = rel:gsub("%s*%[([^%[%]]*)%]", function(inner)
             return is_album_edition_tag(inner) and "" or (" [" .. inner .. "]")
         end)
+        rel = rel:gsub("%s+[%-%:]?%s*[Dd][Ee][Ll][Uu][Xx][Ee]%s*[Ee]?[Dd]?[Ii]?[Tt]?[Ii]?[Oo]?[Nn]?$", "")
+        rel = rel:gsub("%s+[%-%:]?%s*[Ee][Xx][Tt][Ee][Nn][Dd][Ee][Dd]%s*[Ee]?[Dd]?[Ii]?[Tt]?[Ii]?[Oo]?[Nn]?$", "")
         rel = trim(rel:gsub("%s+", " "))
     end
     if rel == "" then return nil, nil end
@@ -837,22 +974,70 @@ local function normalize_album(clean_artist, raw_release)
     return disp:lower(), disp
 end
 
-local all_time_tracks = {}
-local all_time_album_tracks = {}
+local known_album = {}
+local known_album_self = {}
 for _, item in ipairs(cached_listens) do
     local m0 = item.track_metadata or {}
-    local ca0, _, sk0, ct0 = normalize_title(m0.artist_name or "Unknown Artist", m0.track_name or "Unknown Track")
-    local can_sk0 = split_mode and sk0 or (ca0 .. " - " .. canonical_track_name(ca0, ct0)):lower()
-    local ak0 = ca0:lower()
-    all_time_tracks[ak0] = all_time_tracks[ak0] or {}
-    all_time_tracks[ak0][can_sk0] = true
-
-    local alk0 = normalize_album(ca0, get_release_name(m0))
-    if alk0 then
-        all_time_album_tracks[alk0] = all_time_album_tracks[alk0] or {}
-        all_time_album_tracks[alk0][can_sk0] = true
+    local raw_rel0 = get_release_name(m0)
+    if raw_rel0 ~= "" then
+        local ca0, _, sk0, ct0 = normalize_title(m0.artist_name or "Unknown Artist", m0.track_name or "Unknown Track")
+        local _, alb_disp0 = normalize_album(ca0, raw_rel0)
+        if alb_disp0 then
+            local rel_only = alb_disp0:sub(#ca0 + 4)
+            if not rel_only:lower():match("%s*%-%s*single$") then
+                local can_sk0 = split_mode and sk0 or (ca0 .. " - " .. canonical_track_name(ca0, ct0)):lower()
+                local is_self = (rel_only:lower() == canonical_track_name(ca0, ct0):lower())
+                if not known_album[can_sk0] or (known_album_self[can_sk0] and not is_self) then
+                    known_album[can_sk0] = rel_only
+                    known_album_self[can_sk0] = is_self
+                end
+            end
+        end
     end
 end
+
+local function resolve_track_album(clean_artist, clean_track, exact_key, song_key, meta)
+    local raw_rel = get_release_name(meta)
+    local alb_key, alb_disp = normalize_album(clean_artist, raw_rel)
+    local base_t_low = canonical_track_name(clean_artist, clean_track):lower()
+    local raw_is_self = alb_disp and (alb_disp:sub(#clean_artist + 4):lower() == base_t_low)
+
+    if not alb_key or raw_is_self then
+        local fallback_rel = known_album[song_key]
+            or known_album[exact_key]
+            or cached_album(dur_cache[exact_key])
+            or cached_album(dur_cache[norm_cache_key(exact_key)])
+            or cached_album(dur_cache[song_key])
+            or cached_album(dur_cache[norm_cache_key(song_key)])
+        if fallback_rel then
+            local fk, fd = normalize_album(clean_artist, fallback_rel)
+            if fk then return fk, fd end
+        end
+    end
+    return alb_key, alb_disp
+end
+
+local all_time_tracks = {}
+local all_time_album_tracks = {}
+local function rebuild_all_time_indexes()
+    all_time_tracks = {}
+    all_time_album_tracks = {}
+    for _, item in ipairs(cached_listens) do
+        local m0 = item.track_metadata or {}
+        local ca0, _, sk0, ct0 = normalize_title(m0.artist_name or "Unknown Artist", m0.track_name or "Unknown Track")
+        local can_sk0 = split_mode and sk0 or (ca0 .. " - " .. canonical_track_name(ca0, ct0)):lower()
+        local ak0 = ca0:lower()
+        all_time_tracks[ak0] = all_time_tracks[ak0] or {}
+        all_time_tracks[ak0][can_sk0] = true
+
+        local alk0 = resolve_track_album(ca0, ct0, sk0, can_sk0, m0)
+        if alk0 then
+            all_time_album_tracks[alk0] = all_time_album_tracks[alk0] or {}
+            all_time_album_tracks[alk0][can_sk0] = true
+        end
+    end
+end
+rebuild_all_time_indexes()
 for _, item in ipairs(listens) do
     local meta = item.track_metadata or {}
     local info = meta.additional_info or {}
@@ -914,8 +1099,12 @@ end
 local candidates = {}
 for sk, cnt in pairs(prelim_plays) do
     local entry_sk = dur_cache[sk] or dur_cache[norm_cache_key(sk)]
-    if not known_dur[sk] and needs_lookup(entry_sk) and matches_active_browse(sk) then
-        table.insert(candidates, { sk = sk, cnt = cnt })
+    local sample = track_meta_sample[sk]
+    local can_sk = sample and (split_mode and sk or (sample.artist .. " - " .. canonical_track_name(sample.artist, sample.title)):lower()) or sk
+    local need_d = (not known_dur[sk]) and needs_lookup(entry_sk)
+    local need_a = (not known_album[can_sk]) and (not known_album[sk]) and needs_album_lookup(entry_sk)
+    if (need_d or need_a) and matches_active_browse(sk) then
+        table.insert(candidates, { sk = sk, cnt = cnt, need_d = need_d, need_a = need_a })
     end
 end
 table.sort(candidates, function(a_item, b_item) return a_item.cnt > b_item.cnt end)
@@ -923,15 +1112,22 @@ table.sort(candidates, function(a_item, b_item) return a_item.cnt > b_item.cnt e
 local cache_dirty = false
 local to_fetch = (fast_mode or local_mode) and 0 or (resolve_all and #candidates or math.min(20, #candidates))
 for i = 1, to_fetch do
-    local sk = candidates[i].sk
+    local cand = candidates[i]
+    local sk = cand.sk
     local sample = track_meta_sample[sk]
-    local status_msg = string.format("Resolving durations (%d/%d): %s - %s...", i, to_fetch, sample.artist, sample.title)
+    local label_verb = resolve_all and "Resolving metadata" or "Resolving durations"
+    local status_msg = string.format("%s (%d/%d): %s - %s...", label_verb, i, to_fetch, sample.artist, sample.title)
     if #status_msg > 76 then status_msg = status_msg:sub(1, 73) .. "..." end
     io.stderr:write("\r\27[2K\27[90m" .. status_msg .. "\27[0m")
     io.stderr:flush()
-    local d, ok = lookup_mb_duration(sample.artist, sample.title, title_index)
-    if d or ok then
-        dur_cache[sk] = { ms = d or false, ts = NOW }
+    local d, alb, ok = lookup_track_meta(sample.artist, sample.title, title_index, cand.need_d, cand.need_a)
+    local prev_entry = dur_cache[sk] or dur_cache[norm_cache_key(sk)]
+    local prev_ms = cached_ms(prev_entry)
+    local prev_alb = cached_album(prev_entry)
+    if d or alb or ok then
+        local final_ms = prev_ms or d or false
+        local final_alb = alb or prev_alb or (ok and false or nil)
+        dur_cache[sk] = { ms = final_ms, album = final_alb, ts = NOW }
         if d then index_title(sk, d) end
         cache_dirty = true
     end
@@ -942,7 +1138,10 @@ if to_fetch > 0 then
     io.stderr:write("\r\27[2K")
     io.stderr:flush()
 end
-if cache_dirty then save_cache() end
+if cache_dirty then
+    save_cache()
+    rebuild_all_time_indexes()
+end
 
 local songs = {}
 local authors = {}
@@ -1008,7 +1207,7 @@ for _, item in ipairs(listens) do
     authors[author_key].total_ms = authors[author_key].total_ms + ms
     authors[author_key].unique_songs[song_key] = true
 
-    local alb_key, alb_disp = normalize_album(clean_artist, get_release_name(meta))
+    local alb_key, alb_disp = resolve_track_album(clean_artist, clean_track, exact_key, song_key, meta)
     if alb_key then
         if not albums[alb_key] then
             albums[alb_key] = { kind = "album", label = alb_disp, plays = 0, total_ms = 0, unique_songs = {} }
@@ -1277,14 +1476,48 @@ if show_unmatched then
     os.exit(0)
 end
 
+local function is_eligible_author(ak, a)
+    if a.total_ms <= 0 then return false end
+    if any_mode then return true end
+    local max_song_ms = 0
+    for sk, _ in pairs(a.unique_songs) do
+        local sms = songs[sk] and songs[sk].total_ms or 0
+        if sms > max_song_ms then max_song_ms = sms end
+    end
+    local hist_tracks = 0
+    if all_time_tracks[ak] then
+        for _ in pairs(all_time_tracks[ak]) do hist_tracks = hist_tracks + 1 end
+    end
+    return (max_song_ms / a.total_ms) < 0.95 and hist_tracks > 10
+end
+
+local function is_eligible_album(alk, alb)
+    if alb.total_ms <= 0 then return false end
+    if any_mode then return true end
+    local max_song_ms = 0
+    for sk, _ in pairs(alb.unique_songs) do
+        local sms = songs[sk] and songs[sk].total_ms or 0
+        if sms > max_song_ms then max_song_ms = sms end
+    end
+    local hist_tracks = 0
+    if all_time_album_tracks[alk] then
+        for _ in pairs(all_time_album_tracks[alk]) do hist_tracks = hist_tracks + 1 end
+    end
+    return (max_song_ms / alb.total_ms) < 0.95 and hist_tracks >= 4
+end
+
 local ranked = {}
 if mode == "author" then
-    for _, a in pairs(authors) do
-        table.insert(ranked, a)
+    for ak, a in pairs(authors) do
+        if is_eligible_author(ak, a) then
+            table.insert(ranked, a)
+        end
     end
 elseif mode == "album" then
-    for _, alb in pairs(albums) do
-        table.insert(ranked, alb)
+    for alk, alb in pairs(albums) do
+        if is_eligible_album(alk, alb) then
+            table.insert(ranked, alb)
+        end
     end
 elseif mode == "music" then
     for _, s in pairs(songs) do
@@ -1298,30 +1531,12 @@ elseif mode == "search" then
     end
 else
     for ak, a in pairs(authors) do
-        local max_song_ms = 0
-        for sk, _ in pairs(a.unique_songs) do
-            local sms = songs[sk] and songs[sk].total_ms or 0
-            if sms > max_song_ms then max_song_ms = sms end
-        end
-        local hist_tracks = 0
-        if all_time_tracks[ak] then
-            for _ in pairs(all_time_tracks[ak]) do hist_tracks = hist_tracks + 1 end
-        end
-        if a.total_ms > 0 and (max_song_ms / a.total_ms) < 0.95 and hist_tracks > 10 then
+        if is_eligible_author(ak, a) then
             table.insert(ranked, a)
         end
     end
     for alk, alb in pairs(albums) do
-        local max_song_ms = 0
-        for sk, _ in pairs(alb.unique_songs) do
-            local sms = songs[sk] and songs[sk].total_ms or 0
-            if sms > max_song_ms then max_song_ms = sms end
-        end
-        local hist_tracks = 0
-        if all_time_album_tracks[alk] then
-            for _ in pairs(all_time_album_tracks[alk]) do hist_tracks = hist_tracks + 1 end
-        end
-        if alb.total_ms > 0 and (max_song_ms / alb.total_ms) < 0.95 and hist_tracks >= 3 then
+        if is_eligible_album(alk, alb) then
             table.insert(ranked, alb)
         end
     end

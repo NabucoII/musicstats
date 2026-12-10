@@ -1,0 +1,1272 @@
+#!/usr/bin/env luajit
+
+local is_win = package.config:sub(1, 1) == string.char(92)
+local q = string.char(34)
+local b = string.char(92)
+
+local function resolve_script_dir()
+    local src_file = debug.getinfo(1, "S").source:gsub("^@", "")
+    local norm = src_file:gsub(b, "/")
+    return norm:match("^(.*)/[^/]+$") or "."
+end
+
+local DATA_DIR = resolve_script_dir() .. "/data"
+local function ensure_dir(dir)
+    if is_win then
+        local win_dir = dir:gsub("/", b)
+        os.execute("if not exist " .. string.format("%q", win_dir) .. " mkdir " .. string.format("%q", win_dir) .. " >nul 2>&1")
+    else
+        os.execute("mkdir -p " .. string.format("%q", dir))
+    end
+end
+
+if is_win then
+    os.execute("chcp 65001 >nul 2>&1")
+end
+
+local function sleep_sec(sec)
+    local n = tonumber(sec) or 1
+    if is_win then
+        local ms = math.max(1, math.floor(n * 1000 + 0.5))
+        os.execute("powershell -NoProfile -Command Start-Sleep -Milliseconds " .. tostring(ms) .. " >nul 2>&1")
+    else
+        os.execute("sleep " .. tostring(n))
+    end
+end
+
+local function esc_win_dq(str_val)
+    return tostring(str_val):gsub(string.char(34), string.char(39))
+end
+
+local function curl_get(url, ua, include_code)
+    local cmd
+    if is_win then
+        local u = esc_win_dq(url)
+        local agent = esc_win_dq(ua)
+        if include_code then
+            cmd = "curl --http1.1 -sL --connect-timeout 8 --max-time 15 -w " .. string.char(34, 92, 110) .. "%{http_code}" .. string.char(34) .. " -A " .. string.char(34) .. agent .. string.char(34) .. " " .. string.char(34) .. u .. string.char(34)
+        else
+            cmd = "curl -sL --connect-timeout 8 --max-time 15 -A " .. string.char(34) .. agent .. string.char(34) .. " " .. string.char(34) .. u .. string.char(34)
+        end
+    else
+        if include_code then
+            cmd = "curl --http1.1 -sL --connect-timeout 8 --max-time 15 -w " .. string.char(39, 92, 110) .. "%{http_code}" .. string.char(39) .. " -A " .. string.format("%q", ua) .. " " .. string.format("%q", url)
+        else
+            cmd = "curl -s -A " .. string.format("%q", ua) .. " " .. string.format("%q", url)
+        end
+    end
+    local pipe = io.popen(cmd)
+    if not pipe then return nil end
+    local out = pipe:read("*a") or ""
+    pipe:close()
+    return out
+end
+
+package.path = DATA_DIR .. "/?.lua;" .. package.path
+local ok_json, json = pcall(require, "dkjson")
+if not ok_json then
+    local dk_url = "https://raw.githubusercontent.com/LuaDist/dkjson/master/dkjson.lua"
+    local dk_dest = DATA_DIR .. "/dkjson.lua"
+    io.stderr:write("\27[1;33mMissing dependency:\27[0m dkjson is not installed.\n")
+    io.stderr:write("  Manual install: \27[36mluarocks install dkjson\27[0m\n")
+    io.stderr:write("  Or fetch directly: \27[36mcurl -fsSL " .. dk_url .. " -o " .. string.format("%q", dk_dest) .. "\27[0m\n\n")
+    io.stderr:write("Download dkjson.lua automatically into musicstats_data/ now? [Y/n]: ")
+    io.stderr:flush()
+    local ans = io.read("*l")
+    if not ans or ans == "" or ans:lower():sub(1, 1) == "y" then
+        ensure_dir(DATA_DIR)
+        local cmd = "curl -fsSL " .. string.format("%q", dk_url) .. " -o " .. string.format("%q", dk_dest)
+        local rc = os.execute(cmd)
+        ok_json, json = pcall(require, "dkjson")
+        if not ok_json or (rc ~= 0 and rc ~= true) then
+            io.stderr:write("\27[1;31mAuto-download failed.\27[0m Please install dkjson manually and re-run.\n")
+            os.exit(1)
+        end
+        io.stderr:write("\27[1;32mInstalled dkjson.lua!\27[0m\n\n")
+    else
+        os.exit(1)
+    end
+end
+
+local PAGE_SIZE = 1000
+local DEFAULT_MS = 210000
+local YT_TAKEOUT_CUTOFF = 1795597518
+local YT_MULTIPLIER = 1
+
+local function trim(s)
+    return tostring(s or ""):gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function pad_utf8(s, width)
+    local chars = {}
+    for ch in tostring(s or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        table.insert(chars, ch)
+    end
+    if #chars >= width then
+        return table.concat(chars, "", 1, width)
+    end
+    return table.concat(chars) .. string.rep(" ", width - #chars)
+end
+
+local TAG_KEYWORDS = {
+    "official",
+    "visualizer",
+    "visualiser",
+    "lyric",
+    "lyrics",
+    "audio",
+    "music video",
+    "video",
+    "explicit",
+    "clean",
+    "hd",
+    "4k",
+    "hq",
+}
+
+local function should_strip_tag(inner)
+    local low = inner:lower()
+    for _, kw in ipairs(TAG_KEYWORDS) do
+        if low:find(kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function strip_youtube_tags(title)
+    local t = tostring(title or "")
+    t = t:gsub("%s*%(([^()]*)%)", function(inner)
+        return should_strip_tag(inner) and "" or (" (" .. inner .. ")")
+    end)
+    t = t:gsub("%s*%[([^%[%]]*)%]", function(inner)
+        return should_strip_tag(inner) and "" or (" [" .. inner .. "]")
+    end)
+    return trim(t:gsub("%s+", " "))
+end
+
+local norm_memo = {}
+local direct_artists = {}
+
+local function normalize_title(raw_artist, raw_track)
+    local memo_key = tostring(raw_artist or "") .. "\0" .. tostring(raw_track or "")
+    local hit = norm_memo[memo_key]
+    if hit then
+        return hit[1], hit[2], hit[3], hit[4]
+    end
+
+    local clean_artist = trim(raw_artist):gsub("%s*%-%s*Topic$", "")
+    if clean_artist == "" then clean_artist = "Unknown Artist" end
+
+    local clean_track = tostring(raw_track or "")
+        :gsub("\226\128\147", "-")
+        :gsub("\226\128\148", "-")
+    clean_track = strip_youtube_tags(clean_track)
+
+    local is_vevo = clean_artist:lower():find("vevo", 1, true) ~= nil
+    local emb_artist, emb_track = clean_track:match("^(.-)%s+%-%s+(.+)$")
+    if emb_artist and emb_track and #trim(emb_artist) > 0 and #trim(emb_track) > 0 then
+        local ea = trim(emb_artist)
+        local et = strip_youtube_tags(emb_track)
+        local ca_low = clean_artist:lower()
+        local ea_low = ea:lower()
+        local known_emb = direct_artists[ea_low] and not direct_artists[ca_low]
+        if is_vevo or ca_low == ea_low or ca_low:find(ea_low, 1, true) or ea_low:find(ca_low, 1, true) or known_emb then
+            clean_artist = ea
+            clean_track = et
+        end
+    end
+
+    local tail_base, tail_art = clean_track:match("^(.-)%s+%-%s+(.+)$")
+    if tail_base and tail_art and trim(tail_art):lower() == clean_artist:lower() then
+        clean_track = trim(tail_base)
+    end
+
+    clean_track = trim(clean_track:gsub("%s*[★☆♪♫♬]+$", ""))
+    if clean_track == "" then clean_track = trim(raw_track) end
+    if clean_track == "" then clean_track = "Unknown Track" end
+
+    local display = clean_artist .. " - " .. clean_track
+    local res = { clean_artist, display, display:lower(), clean_track }
+    norm_memo[memo_key] = res
+    return res[1], res[2], res[3], res[4]
+end
+local VARIANT_KEYWORDS = {
+    "sped up",
+    "slowed",
+    "reverb",
+    "stripped",
+    "acoustic",
+    "remix",
+    "hardstyle",
+    "nightcore",
+    "live",
+    "instrumental",
+    "demo",
+    "version",
+    "edit",
+}
+
+local function is_variant_tag(inner)
+    local low = trim(inner):lower()
+    if low:match("^pt%.?%s*[%w]+$") or low:match("^part%s*[%w]+$") then
+        return true
+    end
+    if low:match("^feat%.?%s+") or low:match("^ft%.?%s+") then
+        return true
+    end
+    for _, kw in ipairs(VARIANT_KEYWORDS) do
+        if low:find(kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function canonical_track_name(_, clean_track)
+    local t = tostring(clean_track or "")
+    t = t:gsub("%s*%(([^()]*)%)", function(inner)
+        return is_variant_tag(inner) and "" or (" (" .. inner .. ")")
+    end)
+    t = t:gsub("%s*%[([^%[%]]*)%]", function(inner)
+        return is_variant_tag(inner) and "" or (" [" .. inner .. "]")
+    end)
+    t = t:gsub("%s*%-?%s*[Pp]t%.?%s*[%w]+$", ""):gsub("%s*%-?%s*[Pp]art%s+[%w]+$", "")
+    t = t:gsub("%s+[Ff][Ee][Aa][Tt]%.?%s+.+$", "")
+    t = t:gsub("%s+[Ff][Tt]%.?%s+.+$", "")
+    t = trim(t:gsub("%s+", " "))
+    return #t > 0 and t or clean_track
+end
+
+local function url_encode(s)
+    return (tostring(s or ""):gsub("([^%w%-_%.~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
+
+local function fetch_listens(user, min_ts, max_ts)
+    local all_listens = {}
+    local page = 1
+    while true do
+        local url = string.format(
+            "https://api.listenbrainz.org/1/user/%s/listens?count=%d",
+            url_encode(user),
+            PAGE_SIZE
+        )
+        if max_ts then
+            url = url .. "&max_ts=" .. tostring(max_ts)
+        end
+
+        io.stderr:write(string.format("\r\27[2K\27[90mFetching listens (%s, page %d)...\27[0m", user, page))
+        io.stderr:flush()
+
+        local data, err
+        for attempt = 1, 5 do
+            local out = curl_get(url, "NabucoStats/1.0", true)
+            if not out then error("Failed to run curl") end
+
+            local raw, code = out:match("^(.*)\n(%d%d%d)$")
+            code = tonumber(code) or 0
+            if code == 200 and raw and raw ~= "" then
+                data, _, err = json.decode(raw)
+                if data and not err then break end
+            else
+                err = "HTTP " .. tostring(code)
+            end
+            io.stderr:write(string.format("\r\27[2K\27[90mPage %d (%s) - retrying %d/5...\27[0m", page, tostring(err), attempt))
+            io.stderr:flush()
+            if attempt < 5 then sleep_sec(code == 429 and 5 or 2) end
+        end
+        if err or not data then error("\nJSON error after 5 attempts: " .. tostring(err)) end
+
+        local batch = (data and data.payload and data.payload.listens) or {}
+        if #batch == 0 then break end
+
+        local reached_min = false
+        for _, item in ipairs(batch) do
+            local ts = tonumber(item.listened_at)
+            if ts then
+                if min_ts and ts < min_ts then
+                    reached_min = true
+                else
+                    table.insert(all_listens, item)
+                end
+                if not max_ts or ts < max_ts then
+                    max_ts = ts
+                end
+            end
+        end
+
+        if reached_min or #batch < PAGE_SIZE then break end
+        page = page + 1
+        sleep_sec(0.3)
+    end
+
+    io.stderr:write("\r\27[2K")
+    io.stderr:flush()
+    return all_listens
+end
+
+local function parse_mode(word)
+    if not word then return nil end
+    local w = word:lower()
+    if w == "author" or w == "authors" or w == "artist" or w == "artists" then
+        return "author"
+    elseif w == "music" or w == "songs" or w == "tracks" then
+        return "music"
+    end
+    return nil
+end
+
+-- Single source of truth for CLI flags (drives both arg parsing & --help)
+local clean_args = {}
+local mult = YT_MULTIPLIER
+local show_unmatched = false
+local resolve_all = false
+local fast_mode = false
+local local_mode = false
+local split_mode = false
+local follow_mode = false
+local help_mode = false
+local login_user = nil
+local me_user = nil
+local peep_user = nil
+
+local FLAG_DEFS = {
+    {
+        names = { "--login" },
+        arg = "<user>",
+        desc = "Use <user> for this run (auto-sets --me on first ever login)",
+        action = function(val) login_user = val end,
+    },
+    {
+        names = { "--me" },
+        arg = "<user>",
+        desc = "Set <user> as the default profile for future runs",
+        action = function(val) me_user = val end,
+    },
+    {
+        names = { "--peep" },
+        arg = "<user>",
+        desc = "Inspect <user> in memory without saving a local scrobble cache",
+        action = function(val) peep_user = val end,
+    },
+    {
+        names = { "--local", "-l", "local" },
+        desc = "Offline mode: read only from local JSON caches without syncing",
+        action = function() local_mode = true end,
+    },
+    {
+        names = { "--fast", "-f" },
+        desc = "Skip missing MusicBrainz duration lookups (still syncs new scrobbles)",
+        action = function() fast_mode = true end,
+    },
+    {
+        names = { "--split", "-s" },
+        desc = "Keep track variants separate (e.g. Pt. II, Sped Up, Stripped)",
+        action = function() split_mode = true end,
+    },
+    {
+        names = { "--follow", "-F" },
+        help_arg = "<q1> [q2...]",
+        desc = "Plot vertical year-by-year timeline charts for artists or tracks",
+        action = function() follow_mode = true end,
+    },
+    {
+        names = { "--resolve", "-r" },
+        desc = "Force-resolve all uncached track durations via MusicBrainz",
+        action = function() resolve_all = true end,
+    },
+    {
+        names = { "--unmatched", "-u" },
+        desc = "List top tracks still using the 3.5 min fallback duration",
+        action = function() show_unmatched = true end,
+    },
+    {
+        names = { "--mult", "-m" },
+        arg = "<N>",
+        desc = "Weight pre-cutoff YouTube Takeout plays (warning: Takeout omits looped plays, so >1 may overrepresent non-looped tracks)",
+        action = function(val) mult = tonumber(val) or YT_MULTIPLIER end,
+    },
+    {
+        names = { "--help", "-h" },
+        desc = "Show this help message and exit",
+        action = function() help_mode = true end,
+    },
+}
+
+local flag_lookup = {}
+for _, def in ipairs(FLAG_DEFS) do
+    for _, name in ipairs(def.names) do
+        flag_lookup[name] = def
+    end
+end
+
+local idx = 1
+while idx <= select("#", ...) do
+    local a = select(idx, ...)
+    local def = flag_lookup[a] or flag_lookup[a:lower()]
+    if def and (flag_lookup[a] or a:lower() == "local") then
+        if def.arg then
+            def.action((select(idx + 1, ...)))
+            idx = idx + 2
+        else
+            def.action()
+            idx = idx + 1
+        end
+    else
+        table.insert(clean_args, a)
+        idx = idx + 1
+    end
+end
+
+if help_mode then
+    print("\n\27[1;35mmusicstats\27[0m \27[90m— ListenBrainz listening history & analytics CLI\27[0m\n")
+    print("\27[1;36mUsage:\27[0m")
+    print("  musicstats [flags] [year <YYYY>] [mode|query] [limit]\n")
+    print("\27[1;36mModes:\27[0m")
+    print("  \27[35m(default)\27[0m       Combined top authors & tracks")
+    print("  \27[35mauthor / artist\27[0m Top artists only")
+    print("  \27[35mmusic / track\27[0m   Top tracks only")
+    print("  \27[35m<search query>\27[0m  Filter tracks matching substring\n")
+    print("\27[1;36mFlags:\27[0m")
+    for _, def in ipairs(FLAG_DEFS) do
+        local lhs = table.concat(def.names, ", ")
+        local arg_lbl = def.help_arg or def.arg
+        if arg_lbl then lhs = lhs .. " " .. arg_lbl end
+        print(string.format("  \27[35m%-28s\27[0m %s", lhs, def.desc))
+    end
+    print("\n\27[1;36mExamples:\27[0m")
+    print("  musicstats --local 50")
+    print("  musicstats --fast year 2026 30")
+    print("  musicstats --local --split \"PINS AND NEEDLES\"")
+    print("  musicstats --local --follow \"PINS AND NEEDLES\" \"nessa barrett\"\n")
+    os.exit(0)
+end
+
+local mode = "combined"
+local query = nil
+local target_year = nil
+local limit_arg = nil
+
+local pos = 1
+if clean_args[pos] and (clean_args[pos]:lower() == "year" or clean_args[pos]:lower() == "years") then
+    target_year = tonumber(clean_args[pos + 1]) or tonumber(os.date("%Y"))
+    pos = pos + 2
+end
+
+local sub = clean_args[pos]
+if sub then
+    local as_num = tonumber(sub)
+    if as_num then
+        limit_arg = as_num
+    else
+        local explicit_mode = parse_mode(sub)
+        if explicit_mode then
+            mode = explicit_mode
+            limit_arg = tonumber(clean_args[pos + 1])
+        else
+            mode = "search"
+            query = sub:lower()
+            limit_arg = tonumber(clean_args[pos + 1])
+        end
+    end
+end
+
+local min_ts, start_max_ts = nil, nil
+if target_year then
+    min_ts = os.time({ year = target_year, month = 1, day = 1, hour = 0, min = 0, sec = 0 })
+    if target_year < tonumber(os.date("%Y")) then start_max_ts = os.time({ year = target_year + 1, month = 1, day = 1, hour = 0, min = 0, sec = 0 }) end
+end
+
+ensure_dir(DATA_DIR)
+local profile_path = DATA_DIR .. "/profile.json"
+local cache_path = DATA_DIR .. "/durations.json"
+
+-- One-time automatic migration from legacy ~/.cache/musicstats_*.json
+local legacy_home = os.getenv("HOME")
+if legacy_home then
+    local legacy_listens = legacy_home .. "/.cache/musicstats_listens.json"
+    local legacy_durs = legacy_home .. "/.cache/musicstats_durations.json"
+    local pf_check = io.open(profile_path, "r")
+    if not pf_check then
+        local llf = io.open(legacy_listens, "r")
+        if llf then
+            local raw = llf:read("*a")
+            llf:close()
+            local out_l = io.open(DATA_DIR .. "/listens_Nabuco.json", "w")
+            if out_l then out_l:write(raw); out_l:close() end
+            local out_p = io.open(profile_path, "w")
+            if out_p then out_p:write(json.encode({ me = "Nabuco" })); out_p:close() end
+        end
+        local ldf = io.open(legacy_durs, "r")
+        if ldf then
+            local raw = ldf:read("*a")
+            ldf:close()
+            local out_d = io.open(cache_path, "w")
+            if out_d then out_d:write(raw); out_d:close() end
+        end
+    else
+        pf_check:close()
+    end
+end
+
+local profile = {}
+local pf = io.open(profile_path, "r")
+if pf then
+    local dec = json.decode(pf:read("*a"))
+    pf:close()
+    if type(dec) == "table" then profile = dec end
+end
+
+local function save_profile()
+    local out_p = io.open(profile_path, "w")
+    if out_p then
+        out_p:write(json.encode(profile))
+        out_p:close()
+    end
+end
+
+if me_user and #me_user > 0 then
+    profile.me = me_user
+    save_profile()
+    io.stderr:write("\27[1;35mDefault profile (--me) set to:\27[0m " .. me_user .. "\n")
+end
+
+local USER = nil
+local is_peep = false
+if peep_user and #peep_user > 0 then
+    USER = peep_user
+    is_peep = true
+elseif login_user and #login_user > 0 then
+    USER = login_user
+    if not profile.me or #profile.me == 0 then
+        profile.me = login_user
+        save_profile()
+        io.stderr:write("\27[1;35mFirst login saved as default (--me):\27[0m " .. login_user .. "\n")
+    end
+elseif profile.me and #profile.me > 0 then
+    USER = profile.me
+else
+    io.stderr:write("\27[1;35mNo profile configured yet.\27[0m Enter ListenBrainz username: ")
+    io.stderr:flush()
+    local entered = io.read("*l")
+    entered = entered and entered:gsub("^%s+", ""):gsub("%s+$", "") or ""
+    if #entered == 0 then
+        io.stderr:write("\27[1;31mError:\27[0m Username cannot be empty.\n")
+        os.exit(1)
+    end
+    profile.me = entered
+    save_profile()
+    USER = entered
+    io.stderr:write("\27[1;35mSaved default profile (--me):\27[0m " .. entered .. "\n")
+end
+
+local safe_user = USER:gsub("[^%w%._%-]", "_")
+local listens_cache_path = DATA_DIR .. "/listens_" .. safe_user .. ".json"
+local cached_listens = {}
+if not is_peep then
+    local lcf = io.open(listens_cache_path, "r")
+    if lcf then
+        io.stderr:write(string.char(27) .. "[90mLoading local listens cache (" .. USER .. ")..." .. string.char(27) .. "[0m")
+        io.stderr:flush()
+        local dec = json.decode(lcf:read("*a"))
+        lcf:close()
+        if type(dec) == "table" then cached_listens = dec end
+    end
+end
+
+local newest_cached_ts = 0
+for _, item in ipairs(cached_listens) do
+    local ts = tonumber(item.listened_at) or 0
+    if ts > newest_cached_ts then newest_cached_ts = ts end
+end
+
+local fresh = (local_mode and not is_peep) and {} or fetch_listens(USER, newest_cached_ts > 0 and (newest_cached_ts + 1) or nil, nil)
+if #fresh > 0 then
+    local seen_ts = {}
+    for _, item in ipairs(cached_listens) do
+        local k = tostring(item.listened_at) .. ":" .. tostring(item.track_metadata and item.track_metadata.track_name)
+        seen_ts[k] = true
+    end
+    for _, item in ipairs(fresh) do
+        local k = tostring(item.listened_at) .. ":" .. tostring(item.track_metadata and item.track_metadata.track_name)
+        if not seen_ts[k] then
+            table.insert(cached_listens, item)
+            seen_ts[k] = true
+        end
+    end
+    if not is_peep then
+        local lcw = io.open(listens_cache_path, "w")
+        if lcw then
+            lcw:write(json.encode(cached_listens))
+            lcw:close()
+        end
+    end
+end
+
+for _, item in ipairs(cached_listens) do
+    local m = item.track_metadata or {}
+    local a = trim(m.artist_name or ""):gsub("%s*%-%s*Topic$", "")
+    local t = tostring(m.track_name or "")
+    if #a > 0 and not a:lower():find("vevo", 1, true) and not t:find(" - ", 1, true) then
+        direct_artists[a:lower()] = true
+    end
+end
+
+local listens = {}
+for _, item in ipairs(cached_listens) do
+    local ts = tonumber(item.listened_at) or 0
+    local ok = true
+    if min_ts and ts < min_ts then ok = false end
+    if start_max_ts and ts >= start_max_ts then ok = false end
+    if ok then table.insert(listens, item) end
+end
+
+-- Load persistent MusicBrainz duration cache (musicstats_data/durations.json)
+local dur_cache = {}
+local cf = io.open(cache_path, "r")
+if cf then
+    io.stderr:write(string.char(13, 27) .. "[2K" .. string.char(27) .. "[90mLoading duration cache..." .. string.char(27) .. "[0m")
+    io.stderr:flush()
+    dur_cache = json.decode(cf:read("*a")) or {}
+    cf:close()
+end
+io.stderr:write(string.char(13, 27) .. "[2K" .. string.char(27) .. "[90mCrunching stats..." .. string.char(27) .. "[0m")
+io.stderr:flush()
+
+local function sanitize_query(s)
+    s = s:gsub("\226\128\153", string.char(39)):gsub("\226\128\152", string.char(39))
+    s = s:gsub("\226\128\147", " "):gsub("\226\128\148", " ")
+    s = s:gsub("[%z\1-\127\194-\244][\128-\191]*", function(ch)
+        if #ch > 1 then
+            return ch:match("^[\195]") and ch or " "
+        end
+        return ch
+    end)
+    return s:gsub([=[[%&%+!%(%)%{%}%[%]%^"~%*:?/\|'-]]=], " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function lookup_itunes_duration(artist, track)
+    local q_term = url_encode(artist .. " " .. track)
+    local url = "https://itunes.apple.com/search?term=" .. q_term .. "&media=music&entity=song&limit=10"
+    local raw = curl_get(url, "musicstats/1.0", false)
+    if not raw or raw == "" then return nil, false end
+    local data = json.decode(raw)
+    if not (data and type(data.results) == "table") then return nil, false end
+
+    local target_a = artist:lower():gsub("[%s%p]+", "")
+    local target_t = track:lower():gsub("[%s%p]+", "")
+    local fallback_len = nil
+    for _, r in ipairs(data.results) do
+        local len = tonumber(r.trackTimeMillis)
+        if len and len > 10000 and len < 600000 then
+            local ra = tostring(r.artistName or ""):lower():gsub("[%s%p]+", "")
+            local rt = tostring(r.trackName or ""):lower():gsub("[%s%p]+", "")
+            local a_ok = (ra == target_a) or ra:find(target_a, 1, true) or target_a:find(ra, 1, true)
+            local t_ok = (rt == target_t) or rt:find(target_t, 1, true) or target_t:find(rt, 1, true)
+            if a_ok and t_ok then
+                if rt == target_t then return len, true end
+                if not fallback_len then fallback_len = len end
+            end
+        end
+    end
+    return fallback_len, true
+end
+
+local function query_mb(q_str, limit, artist_filter)
+    local url = "https://musicbrainz.org/ws/2/recording/?query=" .. url_encode(q_str) .. "&fmt=json&limit=" .. tostring(limit)
+    local raw = curl_get(url, string.format("musicstats/1.0 (https://listenbrainz.org/user/%s)", USER), false)
+    if not raw or raw == "" then return nil, false end
+    local data = json.decode(raw)
+    if not (data and type(data.recordings) == "table") then
+        return nil, false
+    end
+    local target_a = artist_filter and artist_filter:lower():gsub("[%s%p]+", "") or nil
+    for _, r in ipairs(data.recordings) do
+        local len = tonumber(r.length)
+        if len and len > 10000 and len < 600000 then
+            if not target_a then return len, true end
+            local credits = r["artist-credit"] or {}
+            local joined = ""
+            for _, c in ipairs(credits) do
+                joined = joined .. (c.name or (c.artist and c.artist.name) or "")
+            end
+            local norm_c = joined:lower():gsub("[%s%p]+", "")
+            if norm_c == "" or norm_c:find(target_a, 1, true) or target_a:find(norm_c, 1, true) then
+                return len, true
+            end
+        end
+    end
+    return nil, true
+end
+
+local function strip_all_parens(s)
+    s = s:gsub("%s*%([^)]*%)", ""):gsub("%s*%[[^%]]*%]", "")
+    return s:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function lookup_mb_duration(artist, track, title_index)
+    local clean_t = sanitize_query(track)
+    local clean_a = sanitize_query(artist)
+    if clean_t == "" or clean_a == "" then return nil, true end
+
+    local base_t = sanitize_query(strip_all_parens(track))
+
+    -- 0. Check local already-resolved catalog by base title (0 API calls)
+    if title_index and base_t ~= "" then
+        local local_hit = title_index[base_t:lower()]
+        if local_hit then return local_hit, true end
+    end
+
+    -- 1. Fast zero-auth iTunes Search lookup (artist + full track)
+    local d_it, ok_it = lookup_itunes_duration(clean_a, clean_t)
+    if d_it then return d_it, true end
+
+    -- 2. MusicBrainz strict + fuzzy (artist + full track)
+    local strict_q = string.format("recording:\"%s\" AND artist:\"%s\"", clean_t, clean_a)
+    local d1, ok1 = query_mb(strict_q, 15, clean_a)
+    if d1 then return d1, true end
+
+    sleep_sec(1.05)
+    local d2, ok2 = query_mb(clean_t .. " " .. clean_a, 15, clean_a)
+    if d2 then return d2, true end
+
+    -- 3. Strip all (...) and [...] (e.g. Hardstyle, Sped Up, Remix) and retry
+    local ok3, ok4 = true, true
+    if base_t ~= "" and base_t:lower() ~= clean_t:lower() then
+        local d3
+        d3, ok3 = lookup_itunes_duration(clean_a, base_t)
+        if d3 then return d3, true end
+
+        sleep_sec(1.05)
+        local d4
+        d4, ok4 = query_mb(string.format("recording:\"%s\" AND artist:\"%s\"", base_t, clean_a), 15, clean_a)
+        if d4 then return d4, true end
+    end
+
+    -- 4. Title-only fallback (no artist) to grab original track length for remixes/reuploads
+    local search_t = (base_t ~= "" and #base_t >= 4) and base_t or clean_t
+    local ok5 = true
+    if #search_t >= 4 then
+        sleep_sec(1.05)
+        local d5
+        d5, ok5 = query_mb(string.format("recording:\"%s\"", search_t), 10, nil)
+        if d5 and d5 < 600000 then return d5, true end
+    end
+
+    return nil, (ok_it and ok1 and ok2 and ok3 and ok4 and ok5)
+end
+local NOW = os.time()
+local MISS_TTL = 7 * 86400
+
+local function cached_ms(entry)
+    if type(entry) == "number" and entry > 10000 and entry < 600000 then return entry end
+    if type(entry) == "table" and type(entry.ms) == "number" and entry.ms > 10000 and entry.ms < 600000 then return entry.ms end
+    return nil
+end
+
+local function norm_cache_key(k)
+    return tostring(k or ""):lower():gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function needs_lookup(entry)
+    if entry == nil or entry == false then return true end
+    if type(entry) == "table" and entry.ms == false then
+        return resolve_all or ((NOW - (tonumber(entry.ts) or 0)) >= MISS_TTL)
+    end
+    return false
+end
+
+local function save_cache()
+    ensure_dir(DATA_DIR)
+    local wf = io.open(cache_path, "w")
+    if wf then
+        wf:write(json.encode(dur_cache, { indent = true }))
+        wf:close()
+    end
+end
+
+local known_dur = {}
+local prelim_plays = {}
+local track_meta_sample = {}
+
+local all_time_tracks = {}
+for _, item in ipairs(cached_listens) do
+    local m0 = item.track_metadata or {}
+    local ca0, _, sk0 = normalize_title(m0.artist_name or "Unknown Artist", m0.track_name or "Unknown Track")
+    local ak0 = ca0:lower()
+    all_time_tracks[ak0] = all_time_tracks[ak0] or {}
+    all_time_tracks[ak0][sk0] = true
+end
+for _, item in ipairs(listens) do
+    local meta = item.track_metadata or {}
+    local info = meta.additional_info or {}
+    local ts = tonumber(item.listened_at) or 0
+    local client = info.submission_client or ""
+    local is_yt_takeout = (ts <= YT_TAKEOUT_CUTOFF) and (client ~= "Spotify Extended History")
+    local w = is_yt_takeout and mult or 1
+
+    local raw_artist = meta.artist_name or "Unknown Artist"
+    local raw_track = meta.track_name or "Unknown Track"
+    local clean_artist, display, song_key, clean_track = normalize_title(raw_artist, raw_track)
+
+    local d = tonumber(info.duration_ms) or (tonumber(info.duration) and tonumber(info.duration) * 1000)
+    if d and d > 10000 and d < 600000 and d ~= DEFAULT_MS then
+        known_dur[song_key] = d
+    end
+    prelim_plays[song_key] = (prelim_plays[song_key] or 0) + w
+    if not track_meta_sample[song_key] then
+        track_meta_sample[song_key] = { artist = clean_artist, title = clean_track }
+    end
+end
+
+local title_index = {}
+local function index_title(sk, ms)
+    local sep = sk:find(" - ", 1, true)
+    if not sep then return end
+    local t_part = sk:sub(sep + 3)
+    local bt = sanitize_query(strip_all_parens(t_part)):lower()
+    if #bt >= 4 and not title_index[bt] then title_index[bt] = ms end
+end
+for sk, ms in pairs(known_dur) do index_title(sk, ms) end
+for sk, entry in pairs(dur_cache) do
+    local ms = cached_ms(entry)
+    if ms then index_title(sk, ms) end
+end
+
+local active_queries = {}
+if follow_mode then
+    for i = pos, #clean_args do
+        local q_raw = clean_args[i]
+        if q_raw and #q_raw > 0 then
+            table.insert(active_queries, q_raw:lower())
+        end
+    end
+elseif mode == "search" and query and #query > 0 then
+    table.insert(active_queries, query)
+end
+
+local function matches_active_browse(sk)
+    if #active_queries == 0 then return true end
+    for _, q_item in ipairs(active_queries) do
+        if sk:find(q_item, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local candidates = {}
+for sk, cnt in pairs(prelim_plays) do
+    local entry_sk = dur_cache[sk] or dur_cache[norm_cache_key(sk)]
+    if not known_dur[sk] and needs_lookup(entry_sk) and matches_active_browse(sk) then
+        table.insert(candidates, { sk = sk, cnt = cnt })
+    end
+end
+table.sort(candidates, function(a_item, b_item) return a_item.cnt > b_item.cnt end)
+
+local cache_dirty = false
+local to_fetch = (fast_mode or local_mode) and 0 or (resolve_all and #candidates or math.min(20, #candidates))
+for i = 1, to_fetch do
+    local sk = candidates[i].sk
+    local sample = track_meta_sample[sk]
+    local status_msg = string.format("Resolving durations (%d/%d): %s - %s...", i, to_fetch, sample.artist, sample.title)
+    if #status_msg > 76 then status_msg = status_msg:sub(1, 73) .. "..." end
+    io.stderr:write("\r\27[2K\27[90m" .. status_msg .. "\27[0m")
+    io.stderr:flush()
+    local d, ok = lookup_mb_duration(sample.artist, sample.title, title_index)
+    if d or ok then
+        dur_cache[sk] = { ms = d or false, ts = NOW }
+        if d then index_title(sk, d) end
+        cache_dirty = true
+    end
+    if cache_dirty and (i % 5 == 0) then save_cache() end
+    sleep_sec(0.25)
+end
+if to_fetch > 0 then
+    io.stderr:write("\r\27[2K")
+    io.stderr:flush()
+end
+if cache_dirty then save_cache() end
+
+local songs = {}
+local authors = {}
+local weighted_total = 0
+local years_present = {}
+local yearly_songs = {}
+local yearly_authors = {}
+
+for _, item in ipairs(listens) do
+    local meta = item.track_metadata or {}
+    local info = meta.additional_info or {}
+    local ts = tonumber(item.listened_at) or 0
+    local client = info.submission_client or ""
+
+    local is_yt_takeout = (ts <= YT_TAKEOUT_CUTOFF) and (client ~= "Spotify Extended History")
+    local w = is_yt_takeout and mult or 1
+    weighted_total = weighted_total + w
+
+    local raw_artist = meta.artist_name or "Unknown Artist"
+    local raw_track = meta.track_name or "Unknown Track"
+    local clean_artist, display, exact_key, clean_track = normalize_title(raw_artist, raw_track)
+
+    local raw_dur = tonumber(info.duration_ms) or (tonumber(info.duration) and tonumber(info.duration) * 1000)
+    if raw_dur == DEFAULT_MS then
+        raw_dur = nil
+    end
+    local resolved_ms = (raw_dur and raw_dur > 10000 and raw_dur < 600000 and raw_dur)
+        or known_dur[exact_key]
+        or cached_ms(dur_cache[exact_key])
+        or cached_ms(dur_cache[norm_cache_key(exact_key)])
+
+    local song_key = exact_key
+    if not split_mode then
+        local base_track = canonical_track_name(clean_artist, clean_track)
+        if base_track ~= clean_track then
+            display = clean_artist .. " - " .. base_track
+            song_key = display:lower()
+        end
+    end
+    if not resolved_ms then
+        resolved_ms = known_dur[song_key]
+            or cached_ms(dur_cache[song_key])
+            or cached_ms(dur_cache[norm_cache_key(song_key)])
+    end
+    local unit_ms = resolved_ms or DEFAULT_MS
+    local ms = unit_ms * w
+
+    if not songs[song_key] then
+        songs[song_key] = { kind = "track", label = display, plays = 0, total_ms = 0, unmatched = (resolved_ms == nil) }
+    elseif resolved_ms ~= nil then
+        songs[song_key].unmatched = false
+    end
+    songs[song_key].plays = songs[song_key].plays + w
+    songs[song_key].total_ms = songs[song_key].total_ms + ms
+
+    local author_key = clean_artist:lower()
+    if not authors[author_key] then
+        authors[author_key] = { kind = "author", label = clean_artist, plays = 0, total_ms = 0, unique_songs = {} }
+    end
+    authors[author_key].plays = authors[author_key].plays + w
+    authors[author_key].total_ms = authors[author_key].total_ms + ms
+    authors[author_key].unique_songs[song_key] = true
+
+    if follow_mode and ts > 0 then
+        local yr = tonumber(os.date("%Y", ts))
+        if yr then
+            years_present[yr] = true
+            yearly_songs[yr] = yearly_songs[yr] or {}
+            if not yearly_songs[yr][song_key] then
+                yearly_songs[yr][song_key] = { label = display, plays = 0, total_ms = 0 }
+            end
+            yearly_songs[yr][song_key].plays = yearly_songs[yr][song_key].plays + w
+            yearly_songs[yr][song_key].total_ms = yearly_songs[yr][song_key].total_ms + ms
+
+            yearly_authors[yr] = yearly_authors[yr] or {}
+            if not yearly_authors[yr][author_key] then
+                yearly_authors[yr][author_key] = { label = clean_artist, plays = 0, total_ms = 0, unique_songs = {} }
+            end
+            yearly_authors[yr][author_key].plays = yearly_authors[yr][author_key].plays + w
+            yearly_authors[yr][author_key].total_ms = yearly_authors[yr][author_key].total_ms + ms
+            yearly_authors[yr][author_key].unique_songs[song_key] = true
+        end
+    end
+end
+
+for _, a in pairs(authors) do
+    local track_count = 0
+    for _ in pairs(a.unique_songs) do track_count = track_count + 1 end
+    a.track_count = track_count
+end
+
+if follow_mode then
+    local follow_queries = {}
+    for i = pos, #clean_args do
+        local q_raw = clean_args[i]
+        if q_raw and #q_raw > 0 then
+            table.insert(follow_queries, q_raw)
+        end
+    end
+    if #follow_queries == 0 then
+        io.stderr:write("\27[1;31mUsage:\27[0m musicstats [--local] [--split] --follow <query1> [query2 ...]\n")
+        os.exit(1)
+    end
+
+    local sorted_years = {}
+    for yr in pairs(years_present) do table.insert(sorted_years, yr) end
+    table.sort(sorted_years)
+
+    io.stderr:write(string.char(13, 27) .. "[2K")
+    io.stderr:flush()
+
+    for _, raw_q in ipairs(follow_queries) do
+        local q_low = raw_q:lower()
+        local is_author_match = false
+        local display_title = raw_q
+        local matched_labels = {}
+
+        if authors[q_low] and mode ~= "music" then
+            is_author_match = true
+            display_title = "[Artist] " .. authors[q_low].label
+        elseif songs[q_low] and mode ~= "author" then
+            display_title = "[Track]  " .. songs[q_low].label
+            matched_labels[songs[q_low].label] = true
+        else
+            if mode == "author" then
+                for ak, a in pairs(authors) do
+                    if ak:find(q_low, 1, true) then
+                        is_author_match = true
+                        matched_labels[a.label] = true
+                    end
+                end
+                display_title = "[Artist match] \"" .. raw_q .. "\""
+            else
+                for sk, s in pairs(songs) do
+                    if sk:find(q_low, 1, true) then
+                        matched_labels[s.label] = true
+                    end
+                end
+                local label_list = {}
+                for lbl in pairs(matched_labels) do table.insert(label_list, lbl) end
+                table.sort(label_list)
+                if #label_list == 1 then
+                    display_title = "[Track]  " .. label_list[1]
+                else
+                    display_title = string.format("[Tracks matching \"%s\" (%d)]", raw_q, #label_list)
+                end
+            end
+        end
+
+        local rows = {}
+        local max_ms = 0
+        local sum_ms = 0
+        local sum_plays = 0
+
+        for _, yr in ipairs(sorted_years) do
+            local yr_ms = 0
+            local yr_plays = 0
+            local yr_tracks = 0
+
+            if is_author_match then
+                local ya = yearly_authors[yr] or {}
+                if authors[q_low] then
+                    local entry = ya[q_low]
+                    if entry then
+                        yr_ms = entry.total_ms
+                        yr_plays = entry.plays
+                        for _ in pairs(entry.unique_songs) do yr_tracks = yr_tracks + 1 end
+                    end
+                else
+                    local u_set = {}
+                    for ak, entry in pairs(ya) do
+                        if ak:find(q_low, 1, true) then
+                            yr_ms = yr_ms + entry.total_ms
+                            yr_plays = yr_plays + entry.plays
+                            for sk in pairs(entry.unique_songs) do u_set[sk] = true end
+                        end
+                    end
+                    for _ in pairs(u_set) do yr_tracks = yr_tracks + 1 end
+                end
+            else
+                local ys = yearly_songs[yr] or {}
+                if songs[q_low] and mode ~= "author" then
+                    local entry = ys[q_low]
+                    if entry then
+                        yr_ms = entry.total_ms
+                        yr_plays = entry.plays
+                    end
+                else
+                    for sk, entry in pairs(ys) do
+                        if sk:find(q_low, 1, true) then
+                            yr_ms = yr_ms + entry.total_ms
+                            yr_plays = yr_plays + entry.plays
+                            yr_tracks = yr_tracks + 1
+                        end
+                    end
+                end
+            end
+
+            if yr_ms > max_ms then max_ms = yr_ms end
+            sum_ms = sum_ms + yr_ms
+            sum_plays = sum_plays + yr_plays
+            table.insert(rows, { yr = yr, ms = yr_ms, plays = yr_plays, tracks = yr_tracks })
+        end
+
+        print(string.format("\n\27[1;35mTimeline: %s\27[0m \27[90m(All-time: %.1f min, %gx)\27[0m\n", display_title, sum_ms / 60000, sum_plays))
+        local BAR_H = 10
+        local heights = {}
+        for i, r in ipairs(rows) do
+            local h = (max_ms > 0) and math.floor((r.ms / max_ms) * BAR_H + 0.5) or 0
+            if r.ms > 0 and h == 0 then h = 1 end
+            heights[i] = h
+        end
+
+        local COL_W = 6
+        local function center_cell(text, color)
+            local pad_l = math.floor((COL_W - #text) / 2)
+            local pad_r = math.max(0, COL_W - #text - pad_l)
+            return string.rep(" ", pad_l) .. color .. text .. "\27[0m" .. string.rep(" ", pad_r)
+        end
+
+        local top_line = "  "
+        for _, r in ipairs(rows) do
+            local lbl = (r.plays > 0) and string.format("%.0fm", r.ms / 60000) or "-"
+            local col = (r.plays > 0) and "\27[35m" or "\27[90m"
+            top_line = top_line .. center_cell(lbl, col)
+        end
+        print(top_line)
+
+        for level = BAR_H, 1, -1 do
+            local line = "  "
+            for i, _ in ipairs(rows) do
+                if heights[i] >= level then
+                    line = line .. " \27[35m████\27[0m "
+                else
+                    line = line .. " \27[90m░░░░\27[0m "
+                end
+            end
+            print(line)
+        end
+
+        print("  " .. string.rep("─", COL_W * #rows))
+        local yr_line = "  "
+        local play_line = "  "
+        for _, r in ipairs(rows) do
+            local yr_col = (r.plays > 0) and "\27[1;35m" or "\27[90m"
+            yr_line = yr_line .. center_cell(tostring(r.yr), yr_col)
+
+            local p_str = string.format("%gx", r.plays)
+            local p_col = (r.plays > 0) and "\27[0m" or "\27[90m"
+            play_line = play_line .. center_cell(p_str, p_col)
+        end
+        print(yr_line)
+        print(play_line)
+    end
+    print("")
+    os.exit(0)
+end
+
+if show_unmatched then
+    local unmatched = {}
+    for _, s in pairs(songs) do
+        if s.unmatched then table.insert(unmatched, s) end
+    end
+    table.sort(unmatched, function(a_item, b_item) return a_item.plays > b_item.plays end)
+    local u_limit = math.min(limit_arg or 30, #unmatched)
+    local year_tag = target_year and string.format(" in %d", target_year) or ""
+    print(string.format("\n\27[1;33mUnmatched Tracks (Fallback 3.5m)%s: %d total (showing top %d)\27[0m\n", year_tag, #unmatched, u_limit))
+    for i = 1, u_limit do
+        local u = unmatched[i]
+        print(string.format("\27[1;33m%2d.\27[0m %s (%gx, %.1f min est.)", i, pad_utf8(u.label, 48), u.plays, u.total_ms / 60000))
+    end
+    print("")
+    os.exit(0)
+end
+
+local ranked = {}
+if mode == "author" then
+    for _, a in pairs(authors) do
+        table.insert(ranked, a)
+    end
+elseif mode == "music" then
+    for _, s in pairs(songs) do
+        table.insert(ranked, s)
+    end
+elseif mode == "search" then
+    for key, s in pairs(songs) do
+        if key:find(query, 1, true) then
+            table.insert(ranked, s)
+        end
+    end
+else
+    for ak, a in pairs(authors) do
+        local max_song_ms = 0
+        for sk, _ in pairs(a.unique_songs) do
+            local sms = songs[sk] and songs[sk].total_ms or 0
+            if sms > max_song_ms then max_song_ms = sms end
+        end
+        local hist_tracks = 0
+        if all_time_tracks[ak] then
+            for _ in pairs(all_time_tracks[ak]) do hist_tracks = hist_tracks + 1 end
+        end
+        if a.total_ms > 0 and (max_song_ms / a.total_ms) < 0.95 and hist_tracks > 10 then
+            table.insert(ranked, a)
+        end
+    end
+    for _, s in pairs(songs) do
+        table.insert(ranked, s)
+    end
+end
+table.sort(ranked, function(a_item, b_item) return a_item.total_ms > b_item.total_ms end)
+local display_limit = math.min(limit_arg or (query and 50 or 15), #ranked)
+local mult_tag = mult ~= YT_MULTIPLIER and string.format(" | YT x%g", mult) or ""
+local year_tag = target_year and string.format(" in %d", target_year) or ""
+local header
+if mode == "author" then
+    header = string.format("Top %d Authors%s by Listening Time (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
+elseif mode == "music" then
+    header = string.format("Top %d Tracks%s by Listening Time (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
+elseif mode == "search" then
+    header = string.format("Matches for '%s'%s (%d tracks found%s)", query, year_tag, #ranked, mult_tag)
+else
+    header = string.format("Top %d Overall (Authors & Tracks)%s (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
+end
+
+io.stderr:write(string.char(13, 27) .. "[2K")
+io.stderr:flush()
+print(string.format("\n\27[1;36m%s\27[0m\n", header))
+
+local first = ranked[1]
+local top_ms = first and first.total_ms or 1
+local max_bars = 25
+
+for i = 1, display_limit do
+    local item = ranked[i]
+    local mins = item.total_ms / 60000
+    local filled = math.max(1, math.floor((item.total_ms / top_ms) * max_bars))
+    local bar = string.rep("█", filled) .. string.rep("░", max_bars - filled)
+
+    if mode == "author" then
+        print(string.format(
+            "\27[1;33m%2d.\27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx, %d tracks)",
+            i,
+            pad_utf8(item.label, 34),
+            bar,
+            mins,
+            item.plays,
+            item.track_count
+        ))
+    elseif mode == "combined" then
+        if item.kind == "author" then
+            print(string.format(
+                "\27[1;33m%2d.\27[0m \27[1;36m[Artist]\27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx, %d tracks)",
+                i,
+                pad_utf8(item.label, 34),
+                bar,
+                mins,
+                item.plays,
+                item.track_count
+            ))
+        else
+            print(string.format(
+                "\27[1;33m%2d.\27[0m \27[90m[Track] \27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx)",
+                i,
+                pad_utf8(item.label, 34),
+                bar,
+                mins,
+                item.plays
+            ))
+        end
+    else
+        print(string.format(
+            "\27[1;33m%2d.\27[0m %s \27[35m%s\27[0m \27[1;32m%5.1f min\27[0m (%gx)",
+            i,
+            pad_utf8(item.label, 42),
+            bar,
+            mins,
+            item.plays
+        ))
+    end
+end
+print("")

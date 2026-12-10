@@ -1,0 +1,56 @@
+========================================================================
+  musicstats — Setup & Cross-Platform Instructions
+========================================================================
+
+1. REQUIREMENTS
+   You need either LuaJIT (recommended) or standard Lua (5.1 - 5.4)
+   installed and available in your system PATH.
+
+   --- Option A: LuaJIT (Recommended) ---
+   * Official site & source: https://luajit.org/download.html
+   * Windows (winget):       winget install DEVCOM.LuaJIT
+   * Windows (Scoop):        scoop install luajit
+   * Arch / CachyOS:         sudo pacman -S luajit
+   * Ubuntu / Debian:        sudo apt install luajit
+   * Fedora:                 sudo dnf install luajit
+   * macOS (Homebrew):       brew install luajit
+
+   --- Option B: Standard Lua ---
+   * Official site & source: https://www.lua.org/download.html
+   * Windows binaries:       https://luabinaries.sourceforge.net/
+   * Windows (winget):       winget install DEVCOM.Lua
+   * Windows (Scoop):        scoop install lua
+   * Arch / CachyOS:         sudo pacman -S lua
+   * Ubuntu / Debian:        sudo apt install lua5.4
+   * Fedora:                 sudo dnf install lua
+   * macOS (Homebrew):       brew install lua
+
+   --- Other Dependencies ---
+   * curl: Preinstalled on Windows 10/11, macOS, and most Linux distros.
+   * dkjson: Downloaded automatically into data/ on first run if missing
+     (manual source: https://github.com/LuaDist/dkjson).
+
+2. WINDOWS SETUP
+   a) Drag "musicstats.cmd" out of the "optional" folder and place it
+      one level up in the main "musicstats" folder, right next to the
+      "musicstats" file.
+   b) Add the main "musicstats" folder to your Windows User PATH:
+      - Press Win + R, run: rundll32 sysdm.cpl,EditEnvironmentVariables
+      - Under "User variables", select "Path" -> Edit -> New
+      - Paste the full path to the "musicstats" folder and click OK.
+   c) Open a new terminal and run:
+      musicstats --help
+
+3. LINUX / MACOS SETUP
+   a) Make the script executable:
+      chmod +x musicstats
+   b) Add the folder to your PATH or (less recomended) symlink it into ~/.local/bin:
+      ln -s /full/path/to/musicstats/musicstats ~/.local/bin/musicstats
+   c) Open a new terminal and run:
+      musicstats --help
+
+4. DATA STORAGE
+   All profile settings, cached scrobbles, track durations, and
+   dkjson.lua are stored self-contained inside a "data/" subfolder
+   created automatically next to the "musicstats" script.
+========================================================================

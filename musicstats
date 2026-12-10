@@ -312,7 +312,9 @@ local function parse_mode(word)
     local w = word:lower()
     if w == "author" or w == "authors" or w == "artist" or w == "artists" then
         return "author"
-    elseif w == "music" or w == "songs" or w == "tracks" then
+    elseif w == "album" or w == "albums" then
+        return "album"
+    elseif w == "music" or w == "song" or w == "songs" or w == "track" or w == "tracks" then
         return "music"
     end
     return nil
@@ -334,9 +336,9 @@ local peep_user = nil
 
 local FLAG_DEFS = {
     {
-        names = { "--login" },
+        names = { "--user" },
         arg = "<user>",
-        desc = "Use <user> for this run (auto-sets --me on first ever login)",
+        desc = "Use <user> for this run (auto-sets --me on first run)",
         action = function(val) login_user = val end,
     },
     {
@@ -425,8 +427,9 @@ if help_mode then
     print("\27[1;36mUsage:\27[0m")
     print("  musicstats [flags] [year <YYYY>] [mode|query] [limit]\n")
     print("\27[1;36mModes:\27[0m")
-    print("  \27[35m(default)\27[0m       Combined top authors & tracks")
-    print("  \27[35mauthor / artist\27[0m Top artists only")
+    print("  \27[35m(default)\27[0m       Combined top authors, albums & tracks")
+    print("  \27[35mauthor / artist\27[0m Top authors only")
+    print("  \27[35malbum\27[0m           Top albums only")
     print("  \27[35mmusic / track\27[0m   Top tracks only")
     print("  \27[35m<search query>\27[0m  Filter tracks matching substring\n")
     print("\27[1;36mFlags:\27[0m")
@@ -543,7 +546,7 @@ elseif login_user and #login_user > 0 then
     if not profile.me or #profile.me == 0 then
         profile.me = login_user
         save_profile()
-        io.stderr:write("\27[1;35mFirst login saved as default (--me):\27[0m " .. login_user .. "\n")
+        io.stderr:write("\27[1;35mFirst user saved as default (--me):\27[0m " .. login_user .. "\n")
     end
 elseif profile.me and #profile.me > 0 then
     USER = profile.me
@@ -791,13 +794,64 @@ local known_dur = {}
 local prelim_plays = {}
 local track_meta_sample = {}
 
+local ALBUM_EDITION_KEYWORDS = {
+    "deluxe", "extended", "expanded", "special edition", "collector",
+    "anniversary", "bonus", "complete", "reissue", "remaster",
+    "explicit", "clean", "edition", "version",
+}
+
+local function is_album_edition_tag(inner)
+    local low = trim(inner):lower()
+    if low == "more" then return true end
+    for _, kw in ipairs(ALBUM_EDITION_KEYWORDS) do
+        if low:find(kw, 1, true) then return true end
+    end
+    return false
+end
+
+local function get_release_name(meta)
+    if type(meta.release_name) == "string" and meta.release_name ~= "" then
+        return meta.release_name
+    end
+    if type(meta.mbid_mapping) == "table" and type(meta.mbid_mapping.release_name) == "string" then
+        return meta.mbid_mapping.release_name
+    end
+    return ""
+end
+
+local function normalize_album(clean_artist, raw_release)
+    local rel = strip_youtube_tags(raw_release or "")
+    rel = trim(rel:gsub("%s*[★☆♪♫♬]+$", ""))
+    if rel == "" then return nil, nil end
+    if not split_mode then
+        rel = rel:gsub("%s*%(([^()]*)%)", function(inner)
+            return is_album_edition_tag(inner) and "" or (" (" .. inner .. ")")
+        end)
+        rel = rel:gsub("%s*%[([^%[%]]*)%]", function(inner)
+            return is_album_edition_tag(inner) and "" or (" [" .. inner .. "]")
+        end)
+        rel = trim(rel:gsub("%s+", " "))
+    end
+    if rel == "" then return nil, nil end
+    local disp = clean_artist .. " - " .. rel
+    return disp:lower(), disp
+end
+
 local all_time_tracks = {}
+local all_time_album_tracks = {}
 for _, item in ipairs(cached_listens) do
     local m0 = item.track_metadata or {}
-    local ca0, _, sk0 = normalize_title(m0.artist_name or "Unknown Artist", m0.track_name or "Unknown Track")
+    local ca0, _, sk0, ct0 = normalize_title(m0.artist_name or "Unknown Artist", m0.track_name or "Unknown Track")
+    local can_sk0 = split_mode and sk0 or (ca0 .. " - " .. canonical_track_name(ca0, ct0)):lower()
     local ak0 = ca0:lower()
     all_time_tracks[ak0] = all_time_tracks[ak0] or {}
-    all_time_tracks[ak0][sk0] = true
+    all_time_tracks[ak0][can_sk0] = true
+
+    local alk0 = normalize_album(ca0, get_release_name(m0))
+    if alk0 then
+        all_time_album_tracks[alk0] = all_time_album_tracks[alk0] or {}
+        all_time_album_tracks[alk0][can_sk0] = true
+    end
 end
 for _, item in ipairs(listens) do
     local meta = item.track_metadata or {}
@@ -892,10 +946,12 @@ if cache_dirty then save_cache() end
 
 local songs = {}
 local authors = {}
+local albums = {}
 local weighted_total = 0
 local years_present = {}
 local yearly_songs = {}
 local yearly_authors = {}
+local yearly_albums = {}
 
 for _, item in ipairs(listens) do
     local meta = item.track_metadata or {}
@@ -952,6 +1008,16 @@ for _, item in ipairs(listens) do
     authors[author_key].total_ms = authors[author_key].total_ms + ms
     authors[author_key].unique_songs[song_key] = true
 
+    local alb_key, alb_disp = normalize_album(clean_artist, get_release_name(meta))
+    if alb_key then
+        if not albums[alb_key] then
+            albums[alb_key] = { kind = "album", label = alb_disp, plays = 0, total_ms = 0, unique_songs = {} }
+        end
+        albums[alb_key].plays = albums[alb_key].plays + w
+        albums[alb_key].total_ms = albums[alb_key].total_ms + ms
+        albums[alb_key].unique_songs[song_key] = true
+    end
+
     if follow_mode and ts > 0 then
         local yr = tonumber(os.date("%Y", ts))
         if yr then
@@ -970,6 +1036,16 @@ for _, item in ipairs(listens) do
             yearly_authors[yr][author_key].plays = yearly_authors[yr][author_key].plays + w
             yearly_authors[yr][author_key].total_ms = yearly_authors[yr][author_key].total_ms + ms
             yearly_authors[yr][author_key].unique_songs[song_key] = true
+
+            if alb_key then
+                yearly_albums[yr] = yearly_albums[yr] or {}
+                if not yearly_albums[yr][alb_key] then
+                    yearly_albums[yr][alb_key] = { label = alb_disp, plays = 0, total_ms = 0, unique_songs = {} }
+                end
+                yearly_albums[yr][alb_key].plays = yearly_albums[yr][alb_key].plays + w
+                yearly_albums[yr][alb_key].total_ms = yearly_albums[yr][alb_key].total_ms + ms
+                yearly_albums[yr][alb_key].unique_songs[song_key] = true
+            end
         end
     end
 end
@@ -978,6 +1054,11 @@ for _, a in pairs(authors) do
     local track_count = 0
     for _ in pairs(a.unique_songs) do track_count = track_count + 1 end
     a.track_count = track_count
+end
+for _, alb in pairs(albums) do
+    local track_count = 0
+    for _ in pairs(alb.unique_songs) do track_count = track_count + 1 end
+    alb.track_count = track_count
 end
 
 if follow_mode then
@@ -1003,13 +1084,17 @@ if follow_mode then
     for _, raw_q in ipairs(follow_queries) do
         local q_low = raw_q:lower()
         local is_author_match = false
+        local is_album_match = false
         local display_title = raw_q
         local matched_labels = {}
 
-        if authors[q_low] and mode ~= "music" then
+        if authors[q_low] and mode ~= "music" and mode ~= "album" then
             is_author_match = true
             display_title = "[Artist] " .. authors[q_low].label
-        elseif songs[q_low] and mode ~= "author" then
+        elseif albums[q_low] and mode ~= "music" and mode ~= "author" then
+            is_album_match = true
+            display_title = "[Album]  " .. albums[q_low].label
+        elseif songs[q_low] and mode ~= "author" and mode ~= "album" then
             display_title = "[Track]  " .. songs[q_low].label
             matched_labels[songs[q_low].label] = true
         else
@@ -1021,6 +1106,14 @@ if follow_mode then
                     end
                 end
                 display_title = "[Artist match] \"" .. raw_q .. "\""
+            elseif mode == "album" then
+                for alk, alb in pairs(albums) do
+                    if alk:find(q_low, 1, true) then
+                        is_album_match = true
+                        matched_labels[alb.label] = true
+                    end
+                end
+                display_title = "[Album match] \"" .. raw_q .. "\""
             else
                 for sk, s in pairs(songs) do
                     if sk:find(q_low, 1, true) then
@@ -1061,6 +1154,26 @@ if follow_mode then
                     local u_set = {}
                     for ak, entry in pairs(ya) do
                         if ak:find(q_low, 1, true) then
+                            yr_ms = yr_ms + entry.total_ms
+                            yr_plays = yr_plays + entry.plays
+                            for sk in pairs(entry.unique_songs) do u_set[sk] = true end
+                        end
+                    end
+                    for _ in pairs(u_set) do yr_tracks = yr_tracks + 1 end
+                end
+            elseif is_album_match then
+                local yal = yearly_albums[yr] or {}
+                if albums[q_low] then
+                    local entry = yal[q_low]
+                    if entry then
+                        yr_ms = entry.total_ms
+                        yr_plays = entry.plays
+                        for _ in pairs(entry.unique_songs) do yr_tracks = yr_tracks + 1 end
+                    end
+                else
+                    local u_set = {}
+                    for alk, entry in pairs(yal) do
+                        if alk:find(q_low, 1, true) then
                             yr_ms = yr_ms + entry.total_ms
                             yr_plays = yr_plays + entry.plays
                             for sk in pairs(entry.unique_songs) do u_set[sk] = true end
@@ -1169,6 +1282,10 @@ if mode == "author" then
     for _, a in pairs(authors) do
         table.insert(ranked, a)
     end
+elseif mode == "album" then
+    for _, alb in pairs(albums) do
+        table.insert(ranked, alb)
+    end
 elseif mode == "music" then
     for _, s in pairs(songs) do
         table.insert(ranked, s)
@@ -1194,6 +1311,20 @@ else
             table.insert(ranked, a)
         end
     end
+    for alk, alb in pairs(albums) do
+        local max_song_ms = 0
+        for sk, _ in pairs(alb.unique_songs) do
+            local sms = songs[sk] and songs[sk].total_ms or 0
+            if sms > max_song_ms then max_song_ms = sms end
+        end
+        local hist_tracks = 0
+        if all_time_album_tracks[alk] then
+            for _ in pairs(all_time_album_tracks[alk]) do hist_tracks = hist_tracks + 1 end
+        end
+        if alb.total_ms > 0 and (max_song_ms / alb.total_ms) < 0.95 and hist_tracks >= 3 then
+            table.insert(ranked, alb)
+        end
+    end
     for _, s in pairs(songs) do
         table.insert(ranked, s)
     end
@@ -1205,12 +1336,14 @@ local year_tag = target_year and string.format(" in %d", target_year) or ""
 local header
 if mode == "author" then
     header = string.format("Top %d Authors%s by Listening Time (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
+elseif mode == "album" then
+    header = string.format("Top %d Albums%s by Listening Time (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
 elseif mode == "music" then
     header = string.format("Top %d Tracks%s by Listening Time (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
 elseif mode == "search" then
     header = string.format("Matches for '%s'%s (%d tracks found%s)", query, year_tag, #ranked, mult_tag)
 else
-    header = string.format("Top %d Overall (Authors & Tracks)%s (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
+    header = string.format("Top %d Overall (Authors, Albums & Tracks)%s (%s - %d listens%s)", display_limit, year_tag, USER, math.floor(weighted_total), mult_tag)
 end
 
 io.stderr:write(string.char(13, 27) .. "[2K")
@@ -1227,26 +1360,39 @@ for i = 1, display_limit do
     local filled = math.max(1, math.floor((item.total_ms / top_ms) * max_bars))
     local bar = string.rep("█", filled) .. string.rep("░", max_bars - filled)
 
-    if mode == "author" then
+    if mode == "author" or mode == "album" then
         print(string.format(
-            "\27[1;33m%2d.\27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx, %d tracks)",
+            "\27[1;33m%2d.\27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx, %d %s)",
             i,
             pad_utf8(item.label, 34),
             bar,
             mins,
             item.plays,
-            item.track_count
+            item.track_count,
+            item.track_count == 1 and "track" or "tracks"
         ))
     elseif mode == "combined" then
         if item.kind == "author" then
             print(string.format(
-                "\27[1;33m%2d.\27[0m \27[1;36m[Artist]\27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx, %d tracks)",
+                "\27[1;33m%2d.\27[0m \27[1;36m[Artist]\27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx, %d %s)",
                 i,
                 pad_utf8(item.label, 34),
                 bar,
                 mins,
                 item.plays,
-                item.track_count
+                item.track_count,
+                item.track_count == 1 and "track" or "tracks"
+            ))
+        elseif item.kind == "album" then
+            print(string.format(
+                "\27[1;33m%2d.\27[0m \27[1;34m[Album] \27[0m %s \27[35m%s\27[0m \27[1;32m%6.1f min\27[0m (%gx, %d %s)",
+                i,
+                pad_utf8(item.label, 34),
+                bar,
+                mins,
+                item.plays,
+                item.track_count,
+                item.track_count == 1 and "track" or "tracks"
             ))
         else
             print(string.format(
